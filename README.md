@@ -115,7 +115,8 @@ needs `-l en` too, since tagging otherwise uses `CALLS_LANG`.
 
 ```sh
 uv tool install ~/Code/personal/calls     # puts `call` on PATH
-uv tool install --force --reinstall .     # after making changes
+uv tool upgrade calls                     # after a version bump
+uv tool install --force --reinstall .     # after changes without a bump
 ln -s ~/Code/personal/calls/scripts/callscribe ~/bin/callscribe  # any dir on PATH
 ```
 
