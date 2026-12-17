@@ -8,3 +8,6 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Speaker-diarization experiment (local data: embeddings, labels, venv)
+/diarize/
