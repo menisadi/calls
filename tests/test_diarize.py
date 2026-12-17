@@ -90,6 +90,78 @@ class TestDiarizeCommand:
 
         assert seen == [[config.diarize_command, "-q", str(pending)]]
 
+    @pytest.mark.parametrize(
+        ("flags", "expected"),
+        [
+            (["--last"], "dana_done"),
+            (["--last", "--undiarized"], "ariel_new"),
+            (["--last", "--contact", "Ariel"], "ariel_done"),
+            (["--last", "--contact", "Ariel", "--undiarized"], "ariel_new"),
+        ],
+    )
+    def test_last_is_the_newest_call_matching_the_filters(
+        self, config: Config, call, monkeypatch, flags: list[str], expected: str
+    ):
+        calls = {
+            "ariel_old": call("[Ariel]_[0501111111]_2026-09-13_11-00-00"),
+            "ariel_new": call("[Ariel]_[0501111111]_2026-09-14_11-00-00"),
+            "ariel_done": call(BASE),
+            "dana_done": call(OTHER),
+        }
+        for name in ("ariel_done", "dana_done"):
+            sidecar.speakers_path_for(calls[name]).write_text("x", encoding="utf-8")
+            sidecar.record_diarization(calls[name], "m", 0.2)
+        assert _run(config, ["index", "-q"]) == 0
+        seen: list[list[str]] = []
+        _fake_script(monkeypatch, config, seen)
+
+        assert _run(config, ["diarize", *flags, "-q"]) == 0
+
+        assert seen == [[config.diarize_command, "-q", str(calls[expected])]]
+
+    def test_last_takes_a_count(self, config: Config, call, monkeypatch):
+        call("[Ariel]_[0501111111]_2026-09-14_11-00-00")
+        newest = [call(BASE), call(OTHER)]
+        seen: list[list[str]] = []
+        _fake_script(monkeypatch, config, seen)
+
+        assert _run(config, ["diarize", "--last", "2", "-q"]) == 0
+
+        assert seen == [[config.diarize_command, "-q", *map(str, newest)]]
+
+    @pytest.mark.parametrize("value", ["0", "-1", "abc123"])
+    def test_last_rejects_anything_but_a_positive_number(
+        self, config: Config, capsys, value: str
+    ):
+        with pytest.raises(SystemExit):
+            _run(config, ["diarize", "--last", value])
+        assert "--last" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("command", ["translate", "summarize"])
+    def test_last_narrows_contact_in_the_other_commands(
+        self, config: Config, call, capsys, command: str
+    ):
+        call("[Ariel]_[0501111111]_2026-09-14_11-00-00")
+        call(BASE)
+        call(OTHER)
+        assert _run(config, ["index", "-q"]) == 0
+        capsys.readouterr()
+
+        argv = [command, "--contact", "Ariel", "--last", "--list"]
+        assert _run(config, argv) == 0
+
+        lines = capsys.readouterr().out.splitlines()
+        assert len(lines) == 1
+        assert lines[0].startswith(BASE)
+
+    def test_last_narrows_untagged(self, config: Config, call):
+        call("[Ariel]_[0501111111]_2026-09-14_11-00-00")
+        newest = call(BASE)
+        args = cli.build_parser(config).parse_args(["topic", "--last", "--untagged"])
+        assert cli._select_recordings(args, config, "topic", pending_only=True) == [
+            newest
+        ]
+
     def test_a_stale_result_is_not_recorded(self, config: Config, call, monkeypatch):
         recording = call()
         # Left over from an earlier run; this run's script writes nothing.

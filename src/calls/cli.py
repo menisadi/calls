@@ -235,23 +235,14 @@ def cmd_topic(args: argparse.Namespace, config: Config) -> int:
 
     notify = _reporter(args.quiet)
 
-    recordings = []
-    for raw in args.inputs:
-        resolved = _resolve_recording(raw, config)
-        if resolved is None:
-            return 1
-        recordings.append(resolved)
-    if args.last:
-        recordings.extend(sidecar.all_recordings(config)[-1:])
-    if args.untagged:
-        recordings.extend(
-            recording
-            for recording in sidecar.all_recordings(config)
-            if sidecar.stage_status(
-                sidecar.read(sidecar.sidecar_path_for(recording)), "topic"
-            )
-            != "ok"
-        )
+    recordings = _select_recordings(
+        args,
+        config,
+        "topic",
+        pending_only=args.untagged,
+    )
+    if recordings is None:
+        return 1
     if not recordings:
         _warn(f"{PROGRAM_NAME} topic: give a transcript, or --last / --untagged")
         return 1
@@ -335,6 +326,52 @@ def _contact_recordings(contact: str, config: Config) -> list[Path]:
     return recordings
 
 
+def _pending(recording: Path, stage: str) -> bool:
+    data = sidecar.read(sidecar.sidecar_path_for(recording))
+    return sidecar.stage_status(data, stage) != "ok"
+
+
+def _select_recordings(
+    args: argparse.Namespace,
+    config: Config,
+    stage: str,
+    *,
+    pending_only: bool,
+    contact: str | None = None,
+) -> list[Path] | None:
+    """The recordings a stage command should work on.
+
+    Shared by topic/translate/summarize/diarize. The filters narrow each
+    other: --last N is the newest N of whatever --contact and the stage's
+    --un* flag leave. Recordings named explicitly are always included.
+    Returns None (having already warned) if an input is ambiguous or no call
+    matches the contact.
+    """
+    recordings = []
+    for raw in args.inputs:
+        resolved = _resolve_recording(raw, config)
+        if resolved is None:
+            return None
+        recordings.append(resolved)
+    if contact:
+        matches = _contact_recordings(contact, config)
+        if not matches:
+            _warn(f"{PROGRAM_NAME}: no calls match contact '{contact}'")
+            return None
+    elif pending_only or args.last:
+        # Newest first, like the index behind _contact_recordings.
+        matches = sidecar.all_recordings(config)[::-1]
+    else:
+        return recordings
+    if pending_only:
+        matches = [r for r in matches if _pending(r, stage)]
+    if args.last:
+        matches = matches[: args.last]
+    if not contact:
+        matches.reverse()  # archive-wide runs go oldest first
+    return recordings + matches
+
+
 def _stage_line(recording: Path, stage: str) -> str:
     """One --list line: the call, the stage's status and, once done, its engine."""
     data = sidecar.read(sidecar.sidecar_path_for(recording))
@@ -388,38 +425,15 @@ def cmd_translate(args: argparse.Namespace, config: Config) -> int:
 
     notify = _reporter(args.quiet)
 
-    recordings = []
-    for raw in args.inputs:
-        resolved = _resolve_recording(raw, config)
-        if resolved is None:
-            return 1
-        recordings.append(resolved)
-    if args.last:
-        recordings.extend(sidecar.all_recordings(config)[-1:])
-    if args.contact:
-        matches = _contact_recordings(args.contact, config)
-        if not matches:
-            _warn(f"{PROGRAM_NAME}: no calls match contact '{args.contact}'")
-            return 1
-        if args.untranslated:
-            matches = [
-                recording
-                for recording in matches
-                if sidecar.stage_status(
-                    sidecar.read(sidecar.sidecar_path_for(recording)), "translate"
-                )
-                != "ok"
-            ]
-        recordings.extend(matches)
-    elif args.untranslated:
-        recordings.extend(
-            recording
-            for recording in sidecar.all_recordings(config)
-            if sidecar.stage_status(
-                sidecar.read(sidecar.sidecar_path_for(recording)), "translate"
-            )
-            != "ok"
-        )
+    recordings = _select_recordings(
+        args,
+        config,
+        "translate",
+        pending_only=args.untranslated,
+        contact=args.contact,
+    )
+    if recordings is None:
+        return 1
     if not recordings:
         _warn(
             f"{PROGRAM_NAME} translate: give a transcript, or "
@@ -465,37 +479,22 @@ def cmd_translate(args: argparse.Namespace, config: Config) -> int:
     return 1 if failures else 0
 
 
-def _pending(recording: Path, stage: str) -> bool:
-    data = sidecar.read(sidecar.sidecar_path_for(recording))
-    return sidecar.stage_status(data, stage) != "ok"
-
-
 def cmd_diarize(args: argparse.Namespace, config: Config) -> int:
     notify = _reporter(args.quiet)
 
-    recordings = []
-    for raw in args.inputs:
-        resolved = _resolve_recording(raw, config)
-        if resolved is None:
+    recordings = _select_recordings(
+        args,
+        config,
+        "diarize",
+        pending_only=args.undiarized,
+        contact=args.contact,
+    )
+    if recordings is None:
+        return 1
+    for recording in recordings:
+        if recording.suffix.lower() not in config.audio_suffixes:
+            _warn(f"{PROGRAM_NAME}: no recording found for '{recording}'")
             return 1
-        if resolved.suffix.lower() not in config.audio_suffixes:
-            _warn(f"{PROGRAM_NAME}: no recording found for '{raw}'")
-            return 1
-        recordings.append(resolved)
-    if args.last:
-        recordings.extend(sidecar.all_recordings(config)[-1:])
-    if args.contact:
-        matches = _contact_recordings(args.contact, config)
-        if not matches:
-            _warn(f"{PROGRAM_NAME}: no calls match contact '{args.contact}'")
-            return 1
-        if args.undiarized:
-            matches = [r for r in matches if _pending(r, "diarize")]
-        recordings.extend(matches)
-    elif args.undiarized:
-        recordings.extend(
-            r for r in sidecar.all_recordings(config) if _pending(r, "diarize")
-        )
     if not recordings:
         _warn(
             f"{PROGRAM_NAME} diarize: give a recording, or "
@@ -529,38 +528,15 @@ def cmd_summarize(args: argparse.Namespace, config: Config) -> int:
 
     notify = _reporter(args.quiet)
 
-    recordings = []
-    for raw in args.inputs:
-        resolved = _resolve_recording(raw, config)
-        if resolved is None:
-            return 1
-        recordings.append(resolved)
-    if args.last:
-        recordings.extend(sidecar.all_recordings(config)[-1:])
-    if args.contact:
-        matches = _contact_recordings(args.contact, config)
-        if not matches:
-            _warn(f"{PROGRAM_NAME}: no calls match contact '{args.contact}'")
-            return 1
-        if args.unsummarized:
-            matches = [
-                recording
-                for recording in matches
-                if sidecar.stage_status(
-                    sidecar.read(sidecar.sidecar_path_for(recording)), "summarize"
-                )
-                != "ok"
-            ]
-        recordings.extend(matches)
-    elif args.unsummarized:
-        recordings.extend(
-            recording
-            for recording in sidecar.all_recordings(config)
-            if sidecar.stage_status(
-                sidecar.read(sidecar.sidecar_path_for(recording)), "summarize"
-            )
-            != "ok"
-        )
+    recordings = _select_recordings(
+        args,
+        config,
+        "summarize",
+        pending_only=args.unsummarized,
+        contact=args.contact,
+    )
+    if recordings is None:
+        return 1
     if not recordings:
         _warn(
             f"{PROGRAM_NAME} summarize: give a transcript, or "
@@ -863,6 +839,33 @@ def _translation_states(value: str) -> list[str]:
     return states
 
 
+def _positive_int(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if value < 1:
+        raise argparse.ArgumentTypeError(
+            f"expected a positive number, got '{raw}' "
+            "(name a recording before --last, not after it)"
+        )
+    return value
+
+
+def _add_last(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--last",
+        nargs="?",
+        type=_positive_int,
+        const=1,
+        metavar="N",
+        help=(
+            "use only the newest N recordings (default 1) in the archive, or "
+            "of those matching the other filters"
+        ),
+    )
+
+
 def build_parser(config: Config) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=PROGRAM_NAME,
@@ -994,9 +997,7 @@ def build_parser(config: Config) -> argparse.ArgumentParser:
         ),
     )
     topic.add_argument("inputs", nargs="*", help="transcript or recording path")
-    topic.add_argument(
-        "--last", action="store_true", help="use the newest recording in the archive"
-    )
+    _add_last(topic)
     topic.add_argument(
         "--untagged", action="store_true", help="tag every call that has no tag yet"
     )
@@ -1061,9 +1062,7 @@ def build_parser(config: Config) -> argparse.ArgumentParser:
             "`call ls` (a unique prefix of it is enough)"
         ),
     )
-    translator.add_argument(
-        "--last", action="store_true", help="use the newest recording in the archive"
-    )
+    _add_last(translator)
     translator.add_argument(
         "--untranslated",
         action="store_true",
@@ -1137,9 +1136,7 @@ def build_parser(config: Config) -> argparse.ArgumentParser:
             "`call ls` (a unique prefix of it is enough)"
         ),
     )
-    summarizer.add_argument(
-        "--last", action="store_true", help="use the newest recording in the archive"
-    )
+    _add_last(summarizer)
     summarizer.add_argument(
         "--unsummarized",
         action="store_true",
@@ -1214,9 +1211,7 @@ def build_parser(config: Config) -> argparse.ArgumentParser:
             "`call ls` (a unique prefix of it is enough)"
         ),
     )
-    diarizer.add_argument(
-        "--last", action="store_true", help="use the newest recording in the archive"
-    )
+    _add_last(diarizer)
     diarizer.add_argument(
         "--undiarized",
         action="store_true",
