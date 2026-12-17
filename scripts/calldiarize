@@ -1,0 +1,380 @@
+#!/usr/bin/env -S uv run --script --python 3.12
+# /// script
+# requires-python = ">=3.12,<3.13"
+# dependencies = [
+#     "pyannote.audio==4.2.0",
+#     "speechbrain==1.1.2",
+#     "numpy",
+# ]
+# ///
+"""Label who speaks when in a two-person call recording.
+
+Writes "<name>.speakers.txt" (and "<name>.speakers.json") for each recording,
+using the recording's timestamped transcript ("<name>.srt", made by
+`callscribe --srt`). Built for mono or fake-stereo calls, where the audio
+itself carries no channel per speaker; recordings with genuinely separate
+channels are skipped, since callscribe already labels those exactly.
+
+How each transcript segment is labelled:
+  1. pyannote (speaker-diarization-community-1, two speakers) finds who speaks
+     when, including overlapping speech.
+  2. Of its two speakers, the one closer to your stored voiceprint is you; the
+     other is named after the contact in the filename.
+  3. A segment where pyannote hears both speakers for >= 0.25 s is "Both".
+     Otherwise the segment's own voiceprint is compared with yours and with
+     the other speaker's (built from this call); too close to call is "?".
+
+Needs a Hugging Face token with access to the gated pyannote model
+(`hf auth login`), ffmpeg, and callscribe when a recording has no .srt yet.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import warnings
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+SR = 16000
+PIPELINE = "pyannote/speaker-diarization-community-1"
+ENCODER = "speechbrain/spkrec-ecapa-voxceleb"
+DEFAULT_VOICEPRINT = Path(
+    os.environ.get(
+        "CALLDIARIZE_VOICEPRINT",
+        Path.home() / ".local/share/calls/voiceprint-me.npy",
+    )
+)
+BOTH_MIN_S = 0.25  # each speaker present this long in a segment -> "Both"
+UNKNOWN_BAND = 0.08  # |score| below this -> "?" (chosen on hand-labelled calls)
+LOW_MARGIN = 0.10  # below this, which pyannote speaker is you is uncertain
+SRT_TIME = r"(\d+):(\d+):(\d+)[,.](\d+)"
+
+ME, THEM, BOTH, UNKNOWN = "me", "them", "both", "unknown"
+
+
+@dataclass
+class Segment:
+    start: float
+    end: float
+    text: str
+    speaker: str = UNKNOWN
+    score: float | None = None
+
+
+# --- pure helpers (no ML imports; unit-tested) ------------------------------
+
+
+def parse_srt(text: str) -> list[Segment]:
+    """Segments from SRT text, in order; blocks without a time line are skipped."""
+    segments = []
+    for block in re.split(r"\n\s*\n", text.strip()):
+        lines = block.strip().splitlines()
+        for i, line in enumerate(lines):
+            m = re.match(SRT_TIME + r"\s*-->\s*" + SRT_TIME, line.strip())
+            if m:
+                g = [int(v) for v in m.groups()]
+                start = g[0] * 3600 + g[1] * 60 + g[2] + g[3] / 1000
+                end = g[4] * 3600 + g[5] * 60 + g[6] + g[7] / 1000
+                body = " ".join(s.strip() for s in lines[i + 1 :]).strip()
+                if body:
+                    segments.append(Segment(start, end, body))
+                break
+    return segments
+
+
+def contact_from_name(stem: str) -> str | None:
+    """'[Ariel Hanemann]_[0525...]_2026-...' -> 'Ariel Hanemann'."""
+    m = re.match(r"\[([^\]]+)\]_\[", stem)
+    return m.group(1) if m else None
+
+
+def present_speakers(
+    start: float, end: float, turns: list[tuple[float, float, str]], min_s: float
+) -> set[str]:
+    """Speakers whose turns overlap [start, end] by at least min_s seconds."""
+    return {spk for s, e, spk in turns if min(end, e) - max(start, s) >= min_s}
+
+
+def decide(both: bool, score: float, band: float = UNKNOWN_BAND) -> str:
+    """The labelling rule: pyannote's 'both' wins, else the voiceprint score."""
+    if both:
+        return BOTH
+    if score > band:
+        return ME
+    if score < -band:
+        return THEM
+    return UNKNOWN
+
+
+def merge_turns(segments: list[Segment]) -> list[Segment]:
+    """Join consecutive segments with the same speaker into one turn."""
+    turns: list[Segment] = []
+    for seg in segments:
+        if turns and turns[-1].speaker == seg.speaker:
+            turns[-1] = Segment(
+                turns[-1].start, seg.end, f"{turns[-1].text} {seg.text}", seg.speaker
+            )
+        else:
+            turns.append(Segment(seg.start, seg.end, seg.text, seg.speaker))
+    return turns
+
+
+def render(
+    stem: str, segments: list[Segment], me: str, them: str, margin: float | None
+) -> str:
+    names = {ME: me, THEM: them, BOTH: f"{me}+{them}", UNKNOWN: "?"}
+    lines = [f"# {stem}"]
+    if margin is None:
+        lines.append("# WARNING: only one speaker found; labels are unreliable")
+    elif margin < LOW_MARGIN:
+        lines.append(
+            f"# WARNING: unsure which speaker is {me} (margin {margin:+.2f});"
+            " the two names may be swapped"
+        )
+    lines.append("")
+    for t in merge_turns(segments):
+        stamp = f"{int(t.start // 60):02d}:{int(t.start % 60):02d}"
+        lines.append(f"[{stamp}] {names[t.speaker]}: {t.text}")
+    return "\n".join(lines) + "\n"
+
+
+def needs_skip(probe_output: str) -> bool:
+    """True when callscribe's probe says the channels really are separate."""
+    verdict = next(
+        (ln for ln in probe_output.splitlines() if "verdict:" in ln), ""
+    ).lower()
+    return bool(verdict) and "no speaker labels" not in verdict
+
+
+# --- audio and models --------------------------------------------------------
+
+
+def load_audio(path: Path) -> Any:
+    import numpy as np
+
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(path), "-ac", "1", "-ar", str(SR)]
+        + ["-f", "f32le", "-"],
+        capture_output=True,
+        check=True,
+    ).stdout
+    return np.frombuffer(raw, np.float32).copy()
+
+
+class Models:
+    """pyannote pipeline and ECAPA encoder, loaded once per run."""
+
+    def __init__(self) -> None:
+        import torch
+        from huggingface_hub import get_token
+        from pyannote.audio import Pipeline
+        from speechbrain.inference.speaker import EncoderClassifier
+
+        self.torch = torch
+        token = get_token()
+        if token:
+            # Lets the encoder download authenticate too, not just the pipeline.
+            os.environ.setdefault("HF_TOKEN", token)
+        self.pipeline = Pipeline.from_pretrained(PIPELINE, token=token)
+        if self.pipeline is None:
+            raise SystemExit(
+                f"calldiarize: cannot load {PIPELINE}; run `hf auth login` and "
+                "accept the model's terms on huggingface.co"
+            )
+        if torch.backends.mps.is_available():
+            self.pipeline.to(torch.device("mps"))
+        cache = Path.home() / ".cache/calldiarize/ecapa"
+        self.encoder = EncoderClassifier.from_hparams(
+            ENCODER, savedir=str(cache), run_opts={"device": "cpu"}
+        )
+
+    def turns(self, audio: Any) -> list[tuple[float, float, str]]:
+        waveform = self.torch.from_numpy(audio)[None]
+        out = self.pipeline({"waveform": waveform, "sample_rate": SR}, num_speakers=2)
+        return [
+            (seg.start, seg.end, spk)
+            for seg, _, spk in out.exclusive_speaker_diarization.itertracks(
+                yield_label=True
+            )
+        ]
+
+    def embed(self, clip: Any) -> Any:
+        import numpy as np
+
+        # Batch size 1 on purpose: batched ECAPA on CPU is ~40x slower here.
+        with self.torch.no_grad():
+            e = self.encoder.encode_batch(self.torch.from_numpy(clip.copy())[None])
+        e = e.squeeze().numpy()
+        return e / np.linalg.norm(e)
+
+
+def speaker_prints(
+    models: Models, audio: Any, turns: list[tuple[float, float, str]]
+) -> dict[str, Any]:
+    """Mean voiceprint per pyannote speaker from its longest turns."""
+    import numpy as np
+
+    prints = {}
+    for spk in sorted({t[2] for t in turns}):
+        own = sorted((t for t in turns if t[2] == spk), key=lambda t: t[0] - t[1])
+        own = [t for t in own if t[1] - t[0] >= 1.5][:30] or own[:5]
+        clips = [audio[int(a * SR) : int(min(b, a + 10) * SR)] for a, b, _ in own]
+        mean = np.mean([models.embed(c) for c in clips if len(c) >= SR // 4], axis=0)
+        prints[spk] = mean / np.linalg.norm(mean)
+    return prints
+
+
+def segment_print(models: Models, audio: Any, seg: Segment) -> Any:
+    pad = max(0.0, (1.0 - (seg.end - seg.start)) / 2)
+    lo = int(max(0.0, seg.start - pad) * SR)
+    return models.embed(audio[lo : int((seg.end + pad) * SR)])
+
+
+# --- per recording -----------------------------------------------------------
+
+
+def find_srt(recording: Path, outdir: Path, quiet: bool) -> Path:
+    """The recording's .srt beside it or in outdir; else make one with callscribe.
+
+    callscribe also writes a .txt, so it runs in a scratch directory and only
+    the .srt is kept: an existing transcript must not be replaced as a side
+    effect of diarizing.
+    """
+    for candidate in (recording.with_suffix(".srt"), outdir / f"{recording.stem}.srt"):
+        if candidate.is_file():
+            return candidate
+    if not quiet:
+        print(
+            f"{recording.stem}: no .srt yet, running callscribe --srt", file=sys.stderr
+        )
+    with tempfile.TemporaryDirectory() as tmp:
+        subprocess.run(
+            ["callscribe", "-q", "--srt", "-o", tmp, str(recording)],
+            check=True,
+            stdin=subprocess.DEVNULL,
+        )
+        made = Path(tmp) / f"{recording.stem}.srt"
+        target = outdir / made.name
+        shutil.copy2(made, target)
+    return target
+
+
+def diarize(
+    recording: Path, models: Models, voiceprint: Any, args: argparse.Namespace
+) -> dict[str, Any]:
+    outdir = args.outdir or recording.parent
+    segments = parse_srt(find_srt(recording, outdir, args.quiet).read_text("utf-8"))
+    audio = load_audio(recording)
+    turns = models.turns(audio)
+    prints = speaker_prints(models, audio, turns)
+
+    margin: float | None = None
+    if len(prints) >= 2:
+        me_spk = max(prints, key=lambda k: float(prints[k] @ voiceprint))
+        other_spk = next(k for k in prints if k != me_spk)
+        margin = float(prints[me_spk] @ voiceprint - prints[other_spk] @ voiceprint)
+        other = prints[other_spk]
+        for seg in segments:
+            both = present_speakers(seg.start, seg.end, turns, BOTH_MIN_S) == {
+                me_spk,
+                other_spk,
+            }
+            e = segment_print(models, audio, seg)
+            seg.score = round(float(e @ voiceprint - e @ other), 4)
+            seg.speaker = decide(both, seg.score)
+
+    them = args.them or contact_from_name(recording.stem) or "Them"
+    (outdir / f"{recording.stem}.speakers.txt").write_text(
+        render(recording.stem, segments, args.me, them, margin), "utf-8"
+    )
+    result = {
+        "recording": recording.name,
+        "me": args.me,
+        "them": them,
+        "me_margin": None if margin is None else round(margin, 4),
+        "pipeline": PIPELINE,
+        "encoder": ENCODER,
+        "segments": [asdict(s) for s in segments],
+    }
+    (outdir / f"{recording.stem}.speakers.json").write_text(
+        json.dumps(result, ensure_ascii=False, indent=1), "utf-8"
+    )
+    return result
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="calldiarize",
+        description=__doc__.split("\n\n")[0],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="\n\n".join(__doc__.split("\n\n")[1:]),
+    )
+    parser.add_argument("recordings", nargs="+", type=Path)
+    parser.add_argument("-o", "--outdir", type=Path, help="write output here")
+    parser.add_argument(
+        "--voiceprint",
+        type=Path,
+        default=DEFAULT_VOICEPRINT,
+        help=f"your voiceprint (default: {DEFAULT_VOICEPRINT})",
+    )
+    parser.add_argument("--me", default="Me", help="your name in the output")
+    parser.add_argument(
+        "--them", help="the other name (default: contact from filename)"
+    )
+    parser.add_argument("-q", "--quiet", action="store_true")
+    args = parser.parse_args()
+
+    if not args.voiceprint.is_file():
+        parser.error(f"no voiceprint at {args.voiceprint}")
+    if args.outdir:
+        args.outdir.mkdir(parents=True, exist_ok=True)
+
+    warnings.filterwarnings("ignore")
+    import numpy as np
+
+    voiceprint = np.load(args.voiceprint)
+    voiceprint = voiceprint / np.linalg.norm(voiceprint)
+    models: Models | None = None
+    failures = 0
+    for recording in args.recordings:
+        probe = subprocess.run(
+            ["callscribe", "--probe", str(recording)],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+        )
+        if probe.returncode == 0 and needs_skip(probe.stdout):
+            print(
+                f"{recording.stem}: separate channels, callscribe labels these; skipped"
+            )
+            continue
+        try:
+            models = models or Models()
+            result = diarize(recording, models, voiceprint, args)
+        except (subprocess.CalledProcessError, OSError, ValueError) as exc:
+            print(f"calldiarize: failed on {recording.name}: {exc}", file=sys.stderr)
+            failures += 1
+            continue
+        if not args.quiet:
+            counts = {k: 0 for k in (ME, THEM, BOTH, UNKNOWN)}
+            for seg in result["segments"]:
+                counts[seg["speaker"]] += 1
+            margin = result["me_margin"]
+            print(
+                f"{recording.stem}: {counts[ME]} {args.me}, {counts[THEM]} "
+                f"{result['them']}, {counts[BOTH]} both, {counts[UNKNOWN]} unclear"
+                + ("" if margin is None else f" (margin {margin:+.2f})")
+            )
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
