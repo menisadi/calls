@@ -79,6 +79,26 @@ class TestRecordingOnly:
         assert not recording.with_suffix(".txt").is_file()
         assert not sidecar.sidecar_path_for(recording).is_file()
 
+    @pytest.mark.parametrize("given", ["base", "translation"])
+    def test_full_removal_includes_translation_and_speaker_labels(
+        self, config: Config, indexed_call, given: str
+    ):
+        base = "[A]_[0501111111]_2026-08-30_20-22-21"
+        recording = indexed_call(base)
+        derived = [
+            sidecar.translation_path_for(recording),
+            sidecar.speakers_path_for(recording),
+            sidecar.speakers_json_path_for(recording),
+        ]
+        for path in derived:
+            path.write_text("x", encoding="utf-8")
+
+        name = base if given == "base" else derived[0].name
+        assert _rm(config, [name, "--permanent", "--force"]) == 0
+
+        assert not recording.is_file()
+        assert not any(path.exists() for path in derived)
+
 
 class TestDateFilters:
     def test_older_than_selects_only_calls_past_the_cutoff(

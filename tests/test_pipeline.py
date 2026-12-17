@@ -47,6 +47,34 @@ class TestMatchingFiles:
         found = pipeline.matching_files(BRACKETED, config)
         assert {path.stem for path in found} == {BRACKETED}
 
+    def test_includes_files_with_two_part_suffixes(self, config: Config, make_call):
+        recording = make_call(BRACKETED, transcript="text")
+        for suffix in (".en.txt", ".speakers.txt", ".speakers.json"):
+            recording.with_suffix(suffix).write_text("x", encoding="utf-8")
+        make_call(f"{BRACKETED}.en", transcript="decoy")  # a call named "x.en"
+
+        names = {path.name for path in pipeline.matching_files(BRACKETED, config)}
+        assert names == {
+            f"{BRACKETED}.opus",
+            f"{BRACKETED}.txt",
+            f"{BRACKETED}.en.txt",
+            f"{BRACKETED}.speakers.txt",
+            f"{BRACKETED}.speakers.json",
+        }
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            BRACKETED,
+            f"{BRACKETED}.opus",
+            f"{BRACKETED}.en.txt",
+            f"{BRACKETED}.speakers.txt",
+            f"{BRACKETED}.speakers.json",
+        ],
+    )
+    def test_base_name_of_any_file(self, name: str):
+        assert pipeline.base_name_of(name) == BRACKETED
+
     def test_no_match_returns_empty(self, config: Config):
         assert pipeline.matching_files("nothing-here", config) == []
 

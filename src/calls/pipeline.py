@@ -255,8 +255,22 @@ def finish(
             report.failures.append(plan.base)
 
 
+# Derived files whose suffix has two parts. Stripping only the last extension
+# would read "x.en.txt" as belonging to a call named "x.en", so `call rm x`
+# left the translation and speaker labels behind.
+MULTI_PART_SUFFIXES = (".en.txt", ".speakers.txt", ".speakers.json")
+
+
+def base_name_of(name: str) -> str:
+    """A call's base name from any of its file names (or the base itself)."""
+    for suffix in MULTI_PART_SUFFIXES:
+        if name.endswith(suffix):
+            return name.removesuffix(suffix)
+    return name.rsplit(".", 1)[0]
+
+
 def matching_files(base_name: str, config: Config) -> list[Path]:
-    """Every file in the archive whose name, minus its extension, matches.
+    """Every file in the archive belonging to the call with this base name.
 
     An exact string comparison rather than a glob: recorder names are bracketed
     ("[Contact]_[Phone]_..."), and both shell globs and `find -name` read
@@ -268,7 +282,7 @@ def matching_files(base_name: str, config: Config) -> list[Path]:
     return sorted(
         path
         for path in config.calls_dir.iterdir()
-        if path.is_file() and path.name.rsplit(".", 1)[0] == base_name
+        if path.is_file() and base_name_of(path.name) == base_name
     )
 
 

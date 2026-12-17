@@ -675,7 +675,7 @@ def cmd_rm(args: argparse.Namespace, config: Config) -> int:
     # show the whole plan before anything is touched.
     plan: list[tuple[str, list[Path]]] = []
     for raw in names:
-        base_name = Path(raw).name.rsplit(".", 1)[0]
+        base_name = pipeline.base_name_of(Path(raw).name)
         files = pipeline.matching_files(base_name, config)
         if not files:
             matches = _resolve_hash(raw, config)
@@ -743,7 +743,7 @@ def cmd_show(args: argparse.Namespace, config: Config) -> int:
     _COLOR_MODE = args.color
 
     raw = args.name
-    base_name = Path(raw).name.rsplit(".", 1)[0]
+    base_name = pipeline.base_name_of(Path(raw).name)
     if not pipeline.matching_files(base_name, config):
         matches = _resolve_hash(raw, config)
         if len(matches) > 1:
