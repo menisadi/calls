@@ -55,6 +55,10 @@ class Config:
     engine: str = "local"
     claude_model: str = "sonnet"
     claude_confirm_above: int = 10
+    # Speaker labelling is an external script for the same reason as
+    # transcription, plus one more: its ML dependencies (torch, pyannote) are
+    # far heavier than this tool's, so they live in the script's own env.
+    diarize_command: str = "calldiarize"
 
     @classmethod
     def from_env(cls) -> Config:
@@ -110,6 +114,7 @@ class Config:
             claude_confirm_above=int(
                 os.environ.get("CALLS_CLAUDE_CONFIRM_ABOVE", "10")
             ),
+            diarize_command=os.environ.get("CALLS_DIARIZE", "calldiarize"),
         )
 
     def model_for_lang(self, lang: str) -> str:

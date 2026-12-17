@@ -152,6 +152,9 @@ def transcribe(
         command += ["-l", lang]
     if model:
         command += ["-m", model]
+    # Timestamps cost nothing extra here, and `call diarize` needs them;
+    # recovering them later would mean transcribing the call again.
+    command.append("--srt")
     command.append(str(recording))
     try:
         subprocess.run(command, check=True)
@@ -162,6 +165,26 @@ def transcribe(
     except subprocess.CalledProcessError as exc:
         raise PipelineError(
             f"{config.scribe_command} failed on {recording.name}"
+        ) from exc
+
+
+def diarize(recordings: list[Path], config: Config, quiet: bool) -> int:
+    """Run the external speaker-labelling script over recordings in one process.
+
+    One process for the whole batch, so its models load once. Returns the
+    script's exit status (non-zero if any recording failed); which ones
+    succeeded is read back from the files it wrote.
+    """
+    command = [config.diarize_command]
+    if quiet:
+        command.append("-q")
+    command += [str(recording) for recording in recordings]
+    try:
+        return subprocess.run(command, stdin=subprocess.DEVNULL).returncode
+    except FileNotFoundError as exc:
+        raise PipelineError(
+            f"speaker-labelling tool not found: {config.diarize_command} "
+            "(link scripts/calldiarize onto PATH, or set CALLS_DIARIZE)"
         ) from exc
 
 

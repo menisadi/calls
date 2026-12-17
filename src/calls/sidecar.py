@@ -212,6 +212,16 @@ def translation_path_for(recording: Path) -> Path:
     return recording.with_suffix(".en.txt")
 
 
+def speakers_path_for(recording: Path) -> Path:
+    """The speaker-labelled transcript written by the diarize script."""
+    return recording.with_suffix(".speakers.txt")
+
+
+def speakers_json_path_for(recording: Path) -> Path:
+    """The diarize script's per-segment result, read back into the sidecar."""
+    return recording.with_suffix(".speakers.json")
+
+
 def read(sidecar_path: Path) -> dict[str, Any]:
     """The sidecar as raw JSON, or an empty dict if there isn't one."""
     if not sidecar_path.is_file():
@@ -391,6 +401,18 @@ def refresh(
     )
     stages["summarize"] = summarize
 
+    # Like translate: derived from the speaker-labelled file on disk, keeping
+    # record_diarization()'s model, margin and "at".
+    speakers = speakers_path_for(recording)
+    diarize = dict(stages.get("diarize") or {})
+    if speakers.is_file() and speakers.stat().st_size > 0:
+        diarize["status"] = "ok"
+        sidecar["transcript_speakers"] = speakers.name
+    else:
+        diarize["status"] = "missing"
+        sidecar["transcript_speakers"] = None
+    stages["diarize"] = diarize
+
     sidecar["stages"] = stages
     return sidecar
 
@@ -509,20 +531,52 @@ def record_summary(recording: Path, summary: str, model: str) -> dict[str, Any]:
     return sidecar
 
 
+def record_diarization(
+    recording: Path, model: str, me_margin: float | None
+) -> dict[str, Any]:
+    """Record a finished diarize run in the sidecar, and return it.
+
+    The labelled transcript itself is written by the external script; this
+    only records provenance. `me_margin` is how clearly one of the two voices
+    matched the user's voiceprint - a small value means the names may be
+    swapped.
+    """
+    path = sidecar_path_for(recording)
+    sidecar = read(path)
+    sidecar.setdefault("schema", SCHEMA_VERSION)
+    sidecar.setdefault("base", recording.stem)
+    sidecar["transcript_speakers"] = speakers_path_for(recording).name
+
+    stages = dict(sidecar.get("stages") or {})
+    stages["diarize"] = {
+        "status": "ok",
+        "at": now_stamp(),
+        "model": model,
+        "me_margin": me_margin,
+    }
+    sidecar["stages"] = stages
+
+    write(path, sidecar)
+    return sidecar
+
+
 def clear_for_retranscribe(recording: Path) -> None:
     """Drop everything derived from the old transcript, ready for a new one.
 
-    The English translation, tag and summary describe text that is about to be
-    replaced, so they go too, along with their stage provenance. A following
-    refresh() re-derives every stage's status from what is left on disk.
+    The English translation, tag, summary and speaker labels describe text
+    that is about to be replaced, so they go too, along with their stage
+    provenance. A following refresh() re-derives every stage's status from
+    what is left on disk.
     """
     translation_path_for(recording).unlink(missing_ok=True)
+    speakers_path_for(recording).unlink(missing_ok=True)
+    speakers_json_path_for(recording).unlink(missing_ok=True)
     path = sidecar_path_for(recording)
     sidecar = read(path)
-    for key in ("tag", "summary", "transcript_en"):
+    for key in ("tag", "summary", "transcript_en", "transcript_speakers"):
         sidecar.pop(key, None)
     stages = dict(sidecar.get("stages") or {})
-    for stage in ("scribe", "topic", "translate", "summarize"):
+    for stage in ("scribe", "topic", "translate", "summarize", "diarize"):
         stages.pop(stage, None)
     sidecar["stages"] = stages
     write(path, sidecar)

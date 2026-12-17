@@ -13,6 +13,7 @@ import json
 import os
 import sqlite3
 import sys
+import time
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -464,6 +465,64 @@ def cmd_translate(args: argparse.Namespace, config: Config) -> int:
     return 1 if failures else 0
 
 
+def _pending(recording: Path, stage: str) -> bool:
+    data = sidecar.read(sidecar.sidecar_path_for(recording))
+    return sidecar.stage_status(data, stage) != "ok"
+
+
+def cmd_diarize(args: argparse.Namespace, config: Config) -> int:
+    notify = _reporter(args.quiet)
+
+    recordings = []
+    for raw in args.inputs:
+        resolved = _resolve_recording(raw, config)
+        if resolved is None:
+            return 1
+        if resolved.suffix.lower() not in config.audio_suffixes:
+            _warn(f"{PROGRAM_NAME}: no recording found for '{raw}'")
+            return 1
+        recordings.append(resolved)
+    if args.last:
+        recordings.extend(sidecar.all_recordings(config)[-1:])
+    if args.contact:
+        matches = _contact_recordings(args.contact, config)
+        if not matches:
+            _warn(f"{PROGRAM_NAME}: no calls match contact '{args.contact}'")
+            return 1
+        if args.undiarized:
+            matches = [r for r in matches if _pending(r, "diarize")]
+        recordings.extend(matches)
+    elif args.undiarized:
+        recordings.extend(
+            r for r in sidecar.all_recordings(config) if _pending(r, "diarize")
+        )
+    if not recordings:
+        _warn(
+            f"{PROGRAM_NAME} diarize: give a recording, or "
+            "--last / --undiarized / --contact"
+        )
+        return 1
+    if args.list:
+        for recording in recordings:
+            print(_stage_line(recording, "diarize"))
+        return 0
+
+    notify(f"labelling speakers in {len(recordings)} call(s)")
+    # Only results written by this run count: a stale .speakers.json from an
+    # earlier run must not be recorded as this run's success.
+    started = time.time()
+    status = pipeline.diarize(recordings, config, args.quiet)
+    for recording in recordings:
+        result = sidecar.speakers_json_path_for(recording)
+        if not result.is_file() or result.stat().st_mtime < started:
+            continue
+        data = json.loads(result.read_text(encoding="utf-8"))
+        sidecar.record_diarization(
+            recording, str(data.get("pipeline") or ""), data.get("me_margin")
+        )
+    return 1 if status else 0
+
+
 def cmd_summarize(args: argparse.Namespace, config: Config) -> int:
     from .claude import ClaudeError
     from .summarize import Summarizer
@@ -701,8 +760,12 @@ def cmd_show(args: argparse.Namespace, config: Config) -> int:
     # "auto" prefers the English translation - the whole point of translating
     # is to make a call easier to read - but only where one actually exists,
     # so most of the archive (nothing translated yet) is unaffected.
+    speakers = config.calls_dir / f"{base_name}.speakers.txt"
+    showing_speakers = False
     if args.lang == "en" or (args.lang == "auto" and translation.is_file()):
         path, showing_en = translation, True
+    elif speakers.is_file() and not args.plain:
+        path, showing_en, showing_speakers = speakers, False, True
     else:
         path, showing_en = transcript, False
 
@@ -716,10 +779,19 @@ def cmd_show(args: argparse.Namespace, config: Config) -> int:
         header = _style(base_name, _BOLD, _CYAN)
         if showing_en:
             header += _style(" [en]", _DIM)
+        if showing_speakers:
+            header += _style(" [speakers]", _DIM)
         print(header)
         if tag:
             print(_style(tag, _YELLOW))
-    print(path.read_text(encoding="utf-8"), end="")
+    text = path.read_text(encoding="utf-8")
+    if showing_speakers:
+        # The file starts with its own "# <base>" line, which the header
+        # above already shows (and which is noise with --quiet).
+        first, _, rest = text.partition("\n")
+        if first == f"# {base_name}":
+            text = rest.lstrip("\n")
+    print(text, end="")
     return 0
 
 
@@ -802,6 +874,8 @@ def build_parser(config: Config) -> argparse.ArgumentParser:
             f"  CALLS_DB             Index database (default: {config.db_path})\n"
             "  CALLS_SCRIBE         Transcription tool "
             f"(default: {config.scribe_command})\n"
+            "  CALLS_DIARIZE        Speaker-labelling tool "
+            f"(default: {config.diarize_command})\n"
             "  CALLS_MODEL_HE       MLX model for --lang he\n"
             "  CALLS_MODEL_EN       MLX model for --lang en\n"
             "  CALLS_MODEL_TRANSLATE  MLX model for `translate` "
@@ -1120,6 +1194,49 @@ def build_parser(config: Config) -> argparse.ArgumentParser:
     )
     summarizer.set_defaults(handler=cmd_summarize)
 
+    diarizer = subparsers.add_parser(
+        "diarize",
+        parents=[common],
+        help="label who speaks when (you or the other person)",
+        description=(
+            "Label each transcript segment with its speaker - you, the "
+            "contact, both, or unclear - writing '<base>.speakers.txt' next to "
+            "the transcript. Runs the external speaker-labelling script "
+            "(CALLS_DIARIZE), which needs your voiceprint and a few minutes "
+            "per call; `call show` then prints the labelled version."
+        ),
+    )
+    diarizer.add_argument(
+        "inputs",
+        nargs="*",
+        help=(
+            "recording, transcript or sidecar path, or the hash id shown by "
+            "`call ls` (a unique prefix of it is enough)"
+        ),
+    )
+    diarizer.add_argument(
+        "--last", action="store_true", help="use the newest recording in the archive"
+    )
+    diarizer.add_argument(
+        "--undiarized",
+        action="store_true",
+        help="label every call that has no speaker labels yet",
+    )
+    diarizer.add_argument(
+        "--contact",
+        help=(
+            "label every call matching this contact name or phone substring, "
+            "regardless of whether it's already labelled (combine with "
+            "--undiarized to only pick up its pending calls)"
+        ),
+    )
+    diarizer.add_argument(
+        "--list",
+        action="store_true",
+        help="print which calls would be labelled and their current status",
+    )
+    diarizer.set_defaults(handler=cmd_diarize)
+
     idx = subparsers.add_parser(
         "index",
         parents=[common],
@@ -1263,7 +1380,8 @@ def build_parser(config: Config) -> argparse.ArgumentParser:
             "resolves its argument: a base name, any of its files, or a unique "
             "hash prefix from `call ls`. Prints the English translation "
             "instead of the Hebrew transcript when one exists, unless --lang "
-            "says otherwise."
+            "says otherwise. A Hebrew transcript is printed with speaker "
+            "labels when `call diarize` has made them, unless --plain."
         ),
     )
     shower.add_argument(
@@ -1281,6 +1399,14 @@ def build_parser(config: Config) -> argparse.ArgumentParser:
         help=(
             "which version to print: auto prefers the English translation "
             "if one exists (default: %(default)s)"
+        ),
+    )
+    shower.add_argument(
+        "--plain",
+        action="store_true",
+        help=(
+            "print the plain transcript even when a speaker-labelled one "
+            "exists (from `call diarize`)"
         ),
     )
     shower.add_argument(
